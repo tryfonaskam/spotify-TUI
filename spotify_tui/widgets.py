@@ -4,7 +4,10 @@ import time
 
 from rich.style import Style
 from rich.text import Text
+from textual.containers import VerticalScroll
 from textual.widgets import Static
+
+from .lyrics import Lyrics
 
 
 def ms_to_clock(ms: float | int | None) -> str:
@@ -68,6 +71,7 @@ class NowPlayingBar(Static):
         self._shuffle = False
         self._repeat = "off"
         self._volume: int | None = None
+        self._device_name: str | None = None
         self._phase = 0
         self._marquee = 0.0
         self._has_track = False
@@ -76,6 +80,7 @@ class NowPlayingBar(Static):
         self.set_interval(_TICK, self._tick)
 
     def show_state(self, state: dict | None) -> None:
+        self._device_name = ((state or {}).get("device") or {}).get("name") or None
         if not state or not state.get("item"):
             self._has_track = False
             self._playing = False
@@ -128,6 +133,8 @@ class NowPlayingBar(Static):
         ]
         if self._volume is not None:
             parts.append(f"vol {self._volume}%")
+        if self._device_name:
+            parts.append(f"on {self._device_name}")
         return " · ".join(parts)
 
     def _title_line(self, width: int) -> Text:
@@ -216,3 +223,125 @@ class NowPlayingBar(Static):
                     "━", style=Style(color=f"#{_BAR_EMPTY[0]:02x}{_BAR_EMPTY[1]:02x}{_BAR_EMPTY[2]:02x}")
                 )
         return bar
+
+
+class LyricsView(VerticalScroll):
+    """Scrolling lyrics pane that highlights the currently sung line."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._lyrics: Lyrics | None = None
+        self._loading = False
+        self._has_track = False
+        self._playing = False
+        self._duration_ms = 0
+        self._progress_base = 0.0
+        self._progress_at = time.monotonic()
+        self._current_index: int | None = None
+        self._lyrics_id: int | None = None
+
+    def compose(self):
+        yield Static(classes="lyrics-text")
+
+    def on_mount(self) -> None:
+        self.set_interval(_TICK, self._tick)
+
+    @property
+    def _text_widget(self) -> Static:
+        return self.query_one(".lyrics-text", Static)
+
+    def show_state(self, state: dict | None, lyrics: Lyrics | None, loading: bool = False) -> None:
+        item = (state or {}).get("item")
+        self._has_track = bool(item)
+        self._lyrics = lyrics
+        self._loading = loading
+        if item:
+            self._progress_base = float((state or {}).get("progress_ms") or 0)
+            self._progress_at = time.monotonic()
+            self._duration_ms = int(item.get("duration_ms") or 0)
+            self._playing = bool((state or {}).get("is_playing"))
+        else:
+            self._progress_base = 0.0
+            self._duration_ms = 0
+            self._playing = False
+
+        lyrics_id = id(lyrics) if lyrics is not None else None
+        if lyrics_id != self._lyrics_id:
+            self._lyrics_id = lyrics_id
+            self._current_index = None
+            self.scroll_to(y=0, animate=False)
+        self._refresh()
+
+    def _tick(self) -> None:
+        if not self._has_track or not self._playing or not self._lyrics:
+            return
+        if not self._lyrics.is_synced:
+            return
+        progress = self._progress_base
+        if self._duration_ms:
+            elapsed = (time.monotonic() - self._progress_at) * 1000
+            progress = min(self._duration_ms, self._progress_base + elapsed)
+        index = self._lyrics.index_at(progress)
+        if index != self._current_index:
+            self._current_index = index
+            self._refresh()
+
+    def _refresh(self) -> None:
+        widget = self._text_widget
+        if not self._has_track:
+            widget.update(Text("◌  No active playback — play a track to see live lyrics.", style="dim"))
+            return
+        if self._lyrics is None:
+            message = "Loading lyrics…" if self._loading else "No lyrics found for this track."
+            widget.update(Text(message, style="dim"))
+            return
+        if self._lyrics.is_empty:
+            widget.update(Text("♪  Instrumental track — no lyrics.", style="dim"))
+            return
+        if self._lyrics.instrumental and not self._lyrics.is_synced and not self._lyrics.plain:
+            widget.update(Text("♪  Instrumental track — no lyrics.", style="dim"))
+            return
+
+        if self._lyrics.is_synced:
+            self._refresh_synced()
+        else:
+            self._refresh_plain()
+
+    def _refresh_synced(self) -> None:
+        lyrics = self._lyrics
+        if lyrics is None:
+            return
+        progress = self._progress_base
+        if self._playing and self._duration_ms:
+            elapsed = (time.monotonic() - self._progress_at) * 1000
+            progress = min(self._duration_ms, self._progress_base + elapsed)
+        index = lyrics.index_at(progress)
+        self._current_index = index
+
+        content = Text()
+        for position, line in enumerate(lyrics.synced):
+            if position:
+                content.append("\n")
+            if index is not None and position == index:
+                content.append(line.text, style="bold #1ed760")
+            elif index is not None and position < index:
+                content.append(line.text, style="dim")
+            else:
+                content.append(line.text)
+        self._text_widget.update(content)
+
+        if index is not None:
+            height = self.size.height or 0
+            target = max(0, index - max(0, height // 2 - 1))
+            self.scroll_to(y=target, animate=False)
+
+    def _refresh_plain(self) -> None:
+        lyrics = self._lyrics
+        if lyrics is None:
+            return
+        content = Text()
+        for position, line in enumerate(lyrics.plain):
+            if position:
+                content.append("\n")
+            content.append(line)
+        self._text_widget.update(content)

@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 
 from textual import on, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Select, TabbedContent, TabPane
 
 from .api import SpotifyClient, SpotifyError
-from .widgets import NowPlayingBar, ms_to_clock
+from .lyrics import Lyrics, fetch_lyrics
+from .widgets import LyricsView, NowPlayingBar, ms_to_clock
 
 
 def _text(value: object) -> str:
@@ -31,6 +33,9 @@ class SpotifyApp(App):
         Binding("full_stop", "seek_forward", "Seek +10s", show=False),
         Binding("s", "toggle_shuffle", "Shuffle"),
         Binding("r", "cycle_repeat", "Repeat"),
+        Binding("d", "select_device", "Devices"),
+        Binding("l", "show_lyrics", "Lyrics"),
+        Binding("g", "toggle_lyrics_panel", "Lyrics Panel"),
         Binding("slash", "focus_search", "Search"),
         Binding("escape", "focus_library", "Back"),
         Binding("q", "quit", "Quit"),
@@ -47,37 +52,46 @@ class SpotifyApp(App):
         self._search_rows: list[dict] = []
         self._search_timer = None
         self._syncing_filter = False
+        self._lyrics_cache: dict[str, Lyrics | None] = {}
+        self._lyrics_key: str | None = None
+        self._current_lyrics: Lyrics | None = None
+        self._lyrics_loading = False
+        self._lyrics_panel_visible = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        with TabbedContent(initial="tab-library"):
-            with TabPane("Library", id="tab-library"):
-                with Horizontal(id="library-body"):
-                    yield DataTable(id="playlists", cursor_type="row")
-                    yield DataTable(id="tracks", cursor_type="row")
-            with TabPane("Search", id="tab-search"):
-                with Horizontal(id="search-controls"):
-                    yield Input(
-                        placeholder="Search live — type an artist, track, album or playlist",
-                        id="search-input",
-                    )
-                    yield Select(
-                        [
-                            ("All", "all"),
-                            ("Tracks", "track"),
-                            ("Artists", "artist"),
-                            ("Albums", "album"),
-                            ("Playlists", "playlist"),
-                        ],
-                        value="all",
-                        allow_blank=False,
-                        id="search-type",
-                    )
-                    yield Input(
-                        placeholder="Filter results by artist / creator…",
-                        id="artist-filter",
-                    )
-                yield DataTable(id="search-results", cursor_type="row")
+        with Horizontal(id="main-body"):
+            with TabbedContent(initial="tab-library"):
+                with TabPane("Library", id="tab-library"):
+                    with Horizontal(id="library-body"):
+                        yield DataTable(id="playlists", cursor_type="row")
+                        yield DataTable(id="tracks", cursor_type="row")
+                with TabPane("Search", id="tab-search"):
+                    with Horizontal(id="search-controls"):
+                        yield Input(
+                            placeholder="Search live — type an artist, track, album or playlist",
+                            id="search-input",
+                        )
+                        yield Select(
+                            [
+                                ("All", "all"),
+                                ("Tracks", "track"),
+                                ("Artists", "artist"),
+                                ("Albums", "album"),
+                                ("Playlists", "playlist"),
+                            ],
+                            value="all",
+                            allow_blank=False,
+                            id="search-type",
+                        )
+                        yield Input(
+                            placeholder="Filter results by artist / creator…",
+                            id="artist-filter",
+                        )
+                    yield DataTable(id="search-results", cursor_type="row")
+                with TabPane("Lyrics", id="tab-lyrics"):
+                    yield LyricsView(id="lyrics-view")
+            yield LyricsView(id="lyrics-panel")
         yield NowPlayingBar(id="now-playing")
         yield Footer()
 
@@ -85,20 +99,27 @@ class SpotifyApp(App):
         self.query_one("#playlists", DataTable).add_columns("Playlist", "Tracks")
         self.query_one("#tracks", DataTable).add_columns("#", "Title", "Artist", "Album", "Time")
         self.query_one("#search-results", DataTable).add_columns("Type", "Title", "Detail")
+        self.query_one("#lyrics-view", LyricsView).border_title = "Lyrics"
+        self.query_one("#lyrics-panel", LyricsView).border_title = "Live Lyrics"
         self.query_one("#playlists", DataTable).focus()
         self.load_playlists()
         self.refresh_now_playing()
-        self.set_interval(4.0, self.refresh_now_playing)
+        self.set_interval(2.0, self.refresh_now_playing)
 
     @property
     def now_bar(self) -> NowPlayingBar:
         return self.query_one(NowPlayingBar)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action in ("previous_track", "next_track") and isinstance(
-            self.focused, (Input, Select)
-        ):
-            return False
+        if action in ("previous_track", "next_track"):
+            try:
+                current = self.screen
+            except ScreenStackError:
+                return True
+            if isinstance(self.focused, (Input, Select)) or isinstance(
+                current, DevicePickerScreen
+            ):
+                return False
         return True
 
     @work(exclusive=True, group="playlists")
@@ -174,6 +195,7 @@ class SpotifyApp(App):
         except SpotifyError:
             self._state = None
             self.now_bar.show_state(None)
+            self._update_lyrics_views()
             return
         self._state = state
         self.now_bar.show_state(state)
@@ -184,6 +206,63 @@ class SpotifyApp(App):
             self.sub_title = f"{title} — {artists}" if artists else title
         else:
             self.sub_title = "Idle"
+        self._sync_lyrics(item)
+        self._update_lyrics_views()
+
+    @staticmethod
+    def _track_key(item: dict | None) -> str | None:
+        if not item:
+            return None
+        uri = item.get("uri") or item.get("id")
+        if uri:
+            return str(uri)
+        artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+        name = _text(item.get("name"))
+        if not name:
+            return None
+        return f"{name}|{artists}"
+
+    def _sync_lyrics(self, item: dict | None) -> None:
+        key = self._track_key(item)
+        if key == self._lyrics_key:
+            return
+        self._lyrics_key = key
+        if not key:
+            self._current_lyrics = None
+            self._lyrics_loading = False
+            return
+        if key in self._lyrics_cache:
+            self._current_lyrics = self._lyrics_cache[key]
+            self._lyrics_loading = False
+            return
+        self._current_lyrics = None
+        if item.get("type") == "episode":
+            self._lyrics_cache[key] = None
+            self._lyrics_loading = False
+            return
+        self._lyrics_loading = True
+        self.load_lyrics(item, key)
+
+    @work(exclusive=True, group="lyrics")
+    async def load_lyrics(self, item: dict, key: str) -> None:
+        title = _text(item.get("name"))
+        artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+        album = _text((item.get("album") or {}).get("name"))
+        duration = int(item.get("duration_ms") or 0)
+        try:
+            lyrics = await asyncio.to_thread(fetch_lyrics, title, artists, album, duration)
+        except Exception:
+            lyrics = None
+        self._lyrics_cache[key] = lyrics
+        if key != self._lyrics_key:
+            return
+        self._current_lyrics = lyrics
+        self._lyrics_loading = False
+        self._update_lyrics_views()
+
+    def _update_lyrics_views(self) -> None:
+        for view in self.query(LyricsView):
+            view.show_state(self._state, self._current_lyrics, loading=self._lyrics_loading)
 
     @work(group="control")
     async def run_command(self, name: str, *args, **kwargs) -> None:
@@ -225,12 +304,15 @@ class SpotifyApp(App):
         if not device_id:
             self.notify("Could not determine the active device.", severity="error", title="Playback")
             return False
+        return await self._do_transfer(device_id, _text(device.get("name")) or "device")
+
+    async def _do_transfer(self, device_id: str, name: str) -> bool:
         try:
             await asyncio.to_thread(self.client.transfer, device_id, False)
         except SpotifyError as exc:
             self.notify(str(exc), severity="error", title="Playback")
             return False
-        self.notify(f"Connected to {device.get('name', 'device')}", title="Playback")
+        self.notify(f"Connected to {name}", title="Playback")
         await asyncio.sleep(0.5)
         return True
 
@@ -279,6 +361,47 @@ class SpotifyApp(App):
         current = (self._state or {}).get("repeat_state", "off")
         nxt = order[(order.index(current) + 1) % len(order)] if current in order else "off"
         self.run_command("set_repeat", nxt)
+
+    def action_show_lyrics(self) -> None:
+        self.query_one(TabbedContent).active = "tab-lyrics"
+        self.query_one("#lyrics-view", LyricsView).focus()
+        self._update_lyrics_views()
+
+    def action_toggle_lyrics_panel(self) -> None:
+        self._lyrics_panel_visible = not self._lyrics_panel_visible
+        panel = self.query_one("#lyrics-panel", LyricsView)
+        panel.set_class(self._lyrics_panel_visible, "visible")
+        if self._lyrics_panel_visible:
+            panel.show_state(self._state, self._current_lyrics, loading=self._lyrics_loading)
+
+    def action_select_device(self) -> None:
+        self._load_devices()
+
+    @work(exclusive=True, group="devices")
+    async def _load_devices(self) -> None:
+        try:
+            devices = await asyncio.to_thread(self.client.devices)
+        except SpotifyError as exc:
+            self.notify(str(exc), severity="error", title="Devices")
+            return
+        if not devices:
+            self.notify(
+                "No Spotify device found. Open the Spotify app on a device, then try again.",
+                severity="warning",
+                title="Devices",
+            )
+            return
+        self.push_screen(DevicePickerScreen(devices), callback=self._device_picked)
+
+    def _device_picked(self, device: dict | None) -> None:
+        if not device or not device.get("id"):
+            return
+        self._pick_device(device)
+
+    @work(group="control")
+    async def _pick_device(self, device: dict) -> None:
+        if await self._do_transfer(str(device["id"]), _text(device.get("name")) or "device"):
+            self.refresh_now_playing()
 
     def action_focus_search(self) -> None:
         self.query_one(TabbedContent).active = "tab-search"
@@ -494,3 +617,44 @@ class SpotifyApp(App):
             self.run_command("play", uris=[uri])
         else:
             self.run_command("play", context_uri=uri)
+
+
+class DevicePickerScreen(ModalScreen[dict | None]):
+    """Modal listing every Spotify device; Enter picks one, Escape cancels."""
+
+    BINDINGS = [Binding("escape", "dismiss")]
+
+    def __init__(self, devices: list[dict]) -> None:
+        super().__init__()
+        self._devices = devices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="device-picker-body"):
+            yield DataTable(id="device-picker", cursor_type="row")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#device-picker", DataTable)
+        table.add_columns("Device", "Status", "Volume")
+        for index, device in enumerate(self._devices):
+            status = (
+                "playing"
+                if device.get("is_currently_playing")
+                else "active" if device.get("is_active") else ""
+            )
+            volume = device.get("volume_percent")
+            table.add_row(
+                _text(device.get("name")) or "(unknown device)",
+                status,
+                "" if volume is None else f"{volume}%",
+                key=str(index + 1),
+            )
+        table.focus()
+
+    @on(DataTable.RowSelected, "#device-picker")
+    def _device_selected(self, event: DataTable.RowSelected) -> None:
+        try:
+            index = int(event.row_key.value)
+        except (TypeError, ValueError):
+            return
+        if 1 <= index <= len(self._devices):
+            self.dismiss(self._devices[index - 1])

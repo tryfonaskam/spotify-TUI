@@ -3,6 +3,11 @@ Screen {
 }
 
 TabbedContent {
+    width: 1fr;
+    height: 1fr;
+}
+
+#main-body {
     height: 1fr;
 }
 
@@ -52,6 +57,43 @@ TabPane {
 #search-results {
     height: 1fr;
     border: round $primary-darken-2;
+}
+
+#lyrics-view {
+    height: 1fr;
+    padding: 0 1;
+    border: round $primary;
+    border-title-color: $text;
+}
+
+#lyrics-panel {
+    display: none;
+    width: 40%;
+    height: 1fr;
+    padding: 0 1;
+    border: round $primary;
+    border-title-color: $text;
+}
+
+#lyrics-panel.visible {
+    display: block;
+}
+
+.lyrics-text {
+    width: 100%;
+}
+
+#device-picker-body {
+    width: 1fr;
+    height: 1fr;
+    content-align: center middle;
+}
+
+#device-picker {
+    width: 48;
+    height: auto;
+    border: round $primary;
+    border-title-color: $text;
 }
 
 NowPlayingBar {

@@ -81,6 +81,8 @@ cached at `%USERPROFILE%\.spotify_tui\tokens.json` and refreshed automatically.
 | `.`     | Seek forward 10s           |
 | `s`     | Toggle shuffle             |
 | `r`     | Cycle repeat mode          |
+| `l`     | Open the live lyrics tab   |
+| `g`     | Toggle the lyrics panel    |
 | `/`     | Focus the search box       |
 | `esc`   | Back to the library        |
 | `q`     | Quit                       |
@@ -99,6 +101,12 @@ To narrow results by who released a song, type a song, press `Enter` to get the
 list, then type a creator or artist name in the **artist filter** box. The song
 list updates live to only the results whose artist, owner or creator matches.
 Press `Enter` in the filter box to jump into the filtered list.
+
+Press `l` to open the **Lyrics** tab for the currently playing track. When synced
+lyrics are available, the line being sung is highlighted and the view scrolls
+along automatically. Press `g` to toggle a compact **Live Lyrics** panel next to
+the main screen; press `g` again to hide it. Lyrics are fetched from the public
+[LRCLIB](https://lrclib.net) API, so an internet connection is required.
 
 ## Notes and limitations
 
