@@ -1,0 +1,62 @@
+Screen {
+    background: $surface;
+}
+
+TabbedContent {
+    height: 1fr;
+}
+
+TabPane {
+    height: 1fr;
+}
+
+#library-body {
+    height: 1fr;
+}
+
+#playlists {
+    width: 32%;
+    height: 1fr;
+    border: round $primary;
+    border-title-color: $text;
+}
+
+#tracks {
+    width: 68%;
+    height: 1fr;
+    border: round $primary-darken-2;
+    border-title-color: $text;
+}
+
+#search-controls {
+    height: 3;
+    margin: 0 0 1 0;
+}
+
+#search-input {
+    width: 1fr;
+    border: round $primary;
+}
+
+#search-type {
+    width: 22;
+    margin-left: 1;
+}
+
+#artist-filter {
+    width: 40;
+    margin-left: 1;
+    border: round $primary-darken-2;
+}
+
+#search-results {
+    height: 1fr;
+    border: round $primary-darken-2;
+}
+
+NowPlayingBar {
+    height: 3;
+    padding: 0 1;
+    background: $panel;
+    border-top: solid $primary;
+}
